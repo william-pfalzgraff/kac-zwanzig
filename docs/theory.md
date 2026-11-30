@@ -193,6 +193,17 @@ $(N+1)\times n$ amplitude matrix, never the trajectories: cost $O(N(n+n_t))$. Th
 contraction gives the derivative estimators $\langle\dot v(t)v(0)\rangle$ and
 $-\langle v(t)\dot v(0)\rangle$ for free.
 
+**Numerical derivative estimators.** To mimic an analysis that differentiates stored
+velocities with a rule $D$ (by default `np.gradient` with `edge_order=2`), the asymmetric estimator becomes
+$\langle(Dv)(t)\,v(0)\rangle = D\hat C(t)$, an identity for any linear $D$, and the symmetric
+one becomes $\tfrac12\big[D\hat C(t) - D_s\langle v(t)v(s)\rangle\big|_{s=0}\big]$. The
+cross-correlations $R_s(t)=\langle v(t)v(s)\rangle$ at $s=j\Delta t$ (by default
+$j=-2,\dots,2$) come from the same contraction, with $v_n(s)$ in place of $v_n(0)$, and are
+kept per group so the bootstrap resamples them too. Stationarity would give
+$R_s(t)\approx\hat C(t-s)$, which would make the symmetric estimator the asymmetric one; with
+a finite sample the partner term carries its own noise, which is why it is accumulated
+separately.
+
 **Groups and bootstrap.** The trajectories are split into independent groups with a
 complete raw estimate kept per group. The group spread gives the standard error of the
 pooled estimate; resampling groups with replacement and re-forming the pooled ratio gives

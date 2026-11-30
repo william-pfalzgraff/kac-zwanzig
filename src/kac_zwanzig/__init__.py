@@ -44,17 +44,21 @@ See ``README.md`` for the API table, ``docs/theory.md`` for the derivations and
 """
 from .bath import Bath, bath_from_spectral_density, cos_sum, debye, debye_vacf_continuum, ohmic, sin_sum
 from .estimate import (
-                   BootstrapResult,
-                   VACFEstimate,
-                   fd_weights,
-                   finite_difference,
-                   predicted_covariance,
-                   predicted_variance,
-                   predicted_variance_derivative,
-                   time_average_floor,
-                   vacf_direct,
-                   vacf_ensemble,
-                   vacf_time_average,
+    DEFAULT_FD_OFFSETS,
+    BootstrapResult,
+    VACFEstimate,
+    default_numerical_derivative,
+    fd_weights,
+    finite_difference,
+    partner_derivative,
+    predicted_covariance,
+    predicted_variance,
+    predicted_variance_derivative,
+    select_derivative,
+    time_average_floor,
+    vacf_direct,
+    vacf_ensemble,
+    vacf_time_average,
 )
 from .propagate import Trajectory, acceleration, gle_residual, initial_position, position, random_force, velocity
 from .sample import ModeState, default_chunk, iter_sample_modes, sample_modes, sample_state
@@ -76,6 +80,7 @@ __all__ = [
     # estimators
     "VACFEstimate", "BootstrapResult", "vacf_ensemble", "sampled_vacf", "vacf_direct",
     "vacf_time_average", "time_average_floor",
+    "select_derivative", "partner_derivative", "default_numerical_derivative", "DEFAULT_FD_OFFSETS",
     "finite_difference", "fd_weights", "predicted_variance", "predicted_covariance", "predicted_variance_derivative",
     "__version__",
 ]

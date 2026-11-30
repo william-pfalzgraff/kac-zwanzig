@@ -1,6 +1,8 @@
 """Test suite for kac_zwanzig: exact identities (T1-T3), sampling and propagation (T4), the estimators'
 noise formulas, the bootstrap, the random force and the finite differences.  Run ``python -m pytest -q``.
 """
+import functools
+
 import numpy as np
 import pytest
 
@@ -350,3 +352,125 @@ def test_spectral_density_histogram_has_the_right_weight(small):
     dw = small.bath.omega[1] - small.bath.omega[0]
     c1, J1 = small.bath.spectral_density_histogram(bins=np.arange(small.bath.N + 1) * dw)
     assert np.allclose(c1, small.bath.omega) and np.allclose(J1, small.bath.J(c1), rtol=1e-10)
+
+
+# ---------------------------------------------------------------- numerical derivatives of the velocity
+def _brute_numerical(system, t, n, seed, normalization, rule, offsets=(-2, -1, 0, 1, 2)):
+    """Form the trajectories, differentiate each one numerically, then correlate."""
+    dt = t[1] - t[0]
+    al, be = kz.sample_modes(system, n, np.random.default_rng(seed))
+    v = kz.velocity(system, t, al, be)
+    off = np.asarray(offsets)
+    vs = kz.velocity(system, off * dt, al, be)
+    sc = (v[:, 0] ** 2).mean() if normalization == "sample" else system.kT / system.M
+    acc = (np.apply_along_axis(rule, 1, v, dt) * v[:, :1]).mean(0) / sc
+    dv0 = np.apply_along_axis(rule, 1, vs, dt)[:, int(np.flatnonzero(off == 0)[0])]
+    return acc, 0.5 * (acc - (v * dv0[:, None]).mean(0) / sc)
+
+
+@pytest.mark.parametrize("normalization", ["sample", "exact"])
+def test_numerical_estimators_match_per_trajectory_differencing(small, normalization):
+    t = np.arange(0, 10, 0.1)
+    est = kz.vacf_ensemble(small, t, 3000, np.random.default_rng(7), normalization=normalization, n_blocks=1)
+    g2 = functools.partial(np.gradient, edge_order=2)                     # what numerical=True means
+    acc, sym = _brute_numerical(small, t, 3000, 7, normalization, g2)
+    assert np.abs(est.cdot("acc", numerical=True) - acc).max() < 1e-12
+    assert np.abs(est.cdot("sym", numerical=True) - sym).max() < 1e-12
+    assert np.allclose(est.cdot("acc", numerical=True), np.gradient(est.C, 0.1, edge_order=2), atol=1e-14)
+    # plain np.gradient (edge_order=1) as a user-supplied rule
+    acc1, sym1 = _brute_numerical(small, t, 3000, 7, normalization, np.gradient)
+    assert np.abs(est.cdot("acc", numerical=np.gradient) - acc1).max() < 1e-12
+    assert np.abs(est.cdot("sym", numerical=np.gradient) - sym1).max() < 1e-12
+    assert np.allclose(est.C_window[2], est.C, atol=1e-14)               # offset 0 row is C
+    # a one-sided window: the s = 0 partner derivative is then an edge value
+    est1 = kz.vacf_ensemble(small, t, 3000, np.random.default_rng(7), normalization=normalization, n_blocks=1,
+                            fd_offsets=range(0, 5))
+    _, sym1 = _brute_numerical(small, t, 3000, 7, normalization, g2, offsets=range(0, 5))
+    assert np.abs(est1.cdot("sym", numerical=True) - sym1).max() < 1e-12
+
+
+def test_numerical_sym_converges_to_analytic(small):
+    errs = []
+    for dt in (0.2, 0.1, 0.05):
+        t = np.arange(0, 8 + dt / 2, dt)
+        est = small.sampled_vacf(t, 2000, seed=3, n_blocks=10)
+        d = est.cdot("sym", numerical=True) - est.Cdot_sym                 # same sample: only the rule differs
+        errs.append(np.abs(d).max())                                         # ends included: edge_order=2
+    assert errs[0] > errs[1] > errs[2]
+    assert 3.0 < errs[0] / errs[1] < 5.0 and 3.0 < errs[1] / errs[2] < 5.0  # second order everywhere
+
+
+def test_numerical_rule_plumbing(small):
+    t = np.arange(0, 10, 0.1)
+    est = small.sampled_vacf(t, 2000, seed=6, n_blocks=20)
+    calls = []
+
+    def rule(x, dt):
+        calls.append(x.size)
+        return np.gradient(x, dt)
+
+    data = small.inversion_data(t, est, "sym", numerical=rule)
+    assert t.size in calls and len(est.window_offsets) in calls
+    assert np.allclose(data.Cdot, est.cdot("sym", numerical=np.gradient)) and "numerical: rule" in data.source
+    assert "gradient(edge_order=2)" in small.inversion_data(t, est, "sym", numerical=True).source
+    assert kz.default_numerical_derivative.keywords == {"edge_order": 2}
+    # derivative=<callable> is shorthand for acc with that rule; kz.finite_difference reproduces "fd4"
+    fd4 = functools.partial(kz.finite_difference, order=4)
+    assert np.allclose(small.inversion_data(t, est, fd4).Cdot, small.inversion_data(t, est, "fd4").Cdot)
+    # a nonlinear rule falls back to column-by-column application of the partner term
+    sq = lambda x, dt: np.gradient(x, dt) ** 3
+    P = kz.partner_derivative(est.C_window, est.window_offsets, 0.1, sq)
+    direct = np.array([sq(est.C_window[:, k], 0.1)[2] for k in range(t.size)])
+    assert np.allclose(P, direct)
+    # analytic defaults unchanged
+    assert np.array_equal(small.inversion_data(t, est).Cdot, est.Cdot_acc)
+    assert np.array_equal(small.inversion_data(t, est, "sym").Cdot, est.Cdot_sym)
+    with pytest.raises(ValueError, match="returned shape"):
+        est.cdot("acc", numerical=lambda x, dt: x[:-1])
+    with pytest.raises(ValueError, match="widen fd_offsets"):
+        est.cdot("sym", numerical=functools.partial(kz.finite_difference, order=6))
+    with pytest.raises(ValueError, match="not to 'fd4'"):
+        est.cdot("fd4", numerical=True)
+    with pytest.raises(ValueError, match="offset window"):
+        small.sampled_vacf(t, 200, seed=1, fd_offsets=None).cdot("sym", numerical=True)
+    with pytest.raises(ValueError):
+        small.sampled_vacf(t, 200, seed=1, fd_offsets=(-1, 1))           # must contain 0
+    # non-uniform grid: the default window is skipped, an explicit one raises
+    tn = np.array([0.0, 0.1, 0.3, 0.6])
+    assert small.sampled_vacf(tn, 100, seed=1).blocks_Rwin is None
+    with pytest.raises(ValueError):
+        small.sampled_vacf(tn, 100, seed=1, fd_offsets=(0, 1, 2))
+
+
+def test_numerical_derivative_on_exact_data(small):
+    dt = 0.05
+    t = np.arange(0, 10 + dt / 2, dt)
+    Cdot = small.vacf_dot(t)
+    assert np.array_equal(small.inversion_data(t).Cdot, Cdot)                     # default still exact
+    d_acc = small.inversion_data(t, derivative="acc", numerical=True)
+    assert np.allclose(d_acc.Cdot, np.gradient(small.vacf(t), dt, edge_order=2))
+    assert d_acc.source.startswith("exact C")
+    assert abs(d_acc.Cdot[0]) < 10 * dt ** 3                                     # O(dt^3) at t = 0 (C is even)
+    d_acc1 = small.inversion_data(t, derivative="acc", numerical=np.gradient)    # edge_order=1: about -Gamma(0) dt/2
+    assert abs(d_acc1.Cdot[0]) > 0.3 * small.memory_kernel_0 * dt
+    d_sym = small.inversion_data(t, derivative="sym", numerical=True)
+    assert np.abs(d_sym.Cdot - Cdot).max() < 5 * dt ** 2                         # O(dt^2) discretization error
+    assert np.allclose(small.inversion_data(t, derivative="fd4").Cdot, kz.finite_difference(small.vacf(t), dt, 4))
+
+
+def test_bootstrap_numerical_replicates(small):
+    t = np.arange(0, 10, 0.1)
+    est = small.sampled_vacf(t, 4000, seed=8, n_blocks=40)
+    boot = est.bootstrap(50, seed=9)
+    W = boot.window()
+    assert W.shape == (50, len(est.window_offsets), t.size)
+    assert np.allclose(W[:, 2], boot.C) and np.allclose(boot.window(4), W[4])
+    for b in (0, 17):
+        assert np.allclose(boot.cdot(b, "acc"), boot.Cdot_acc[b])
+        assert np.allclose(boot.cdot(b, "acc", True), np.gradient(boot.C[b], 0.1, edge_order=2))
+        P = kz.partner_derivative(W[b], est.window_offsets, 0.1)
+        expect = 0.5 * (np.gradient(boot.C[b], 0.1, edge_order=2) - P)
+        assert np.allclose(boot.cdot(b, "sym", True), expect)
+    reps = np.array([boot.cdot(b, "sym", True) for b in range(50)])
+    # replicate spread ~ standard error from the group spread (numerical and analytic sym are close at dt = 0.1)
+    assert 0.5 < np.median(reps.std(0, ddof=1)[1:] / est.stderr("sym")[1:]) < 2.0

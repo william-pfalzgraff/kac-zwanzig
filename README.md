@@ -123,7 +123,13 @@ $$
 because $v(t)$ is a Gaussian process. The noise is correlated in time on the scale of
 $C$ itself, which matters when $C$ is differentiated or inverted. The derivative can also
 be estimated without differencing, from $⟨\dot{v}(t) v(0)⟩$, since the acceleration is known
-along every trajectory (as the forces are in MD).
+along every trajectory (as the forces are in MD), or symmetrized with its stationarity
+partner $-⟨v(t) \dot{v}(0)⟩$. Either estimator can instead take the velocity derivative
+numerically, as an MD analysis would from stored velocities, with a rule $D$ such as
+`np.gradient` (the default, with `edge_order=2`). Then the asymmetric estimator is $⟨(Dv)(t) v(0)⟩ = D C(t)$ for any linear $D$,
+and the symmetric one also needs the cross-correlations $⟨v(t) v(s)⟩$ at a few offsets
+$s = j\Delta t$ around the time origin, which `sampled_vacf` keeps (`fd_offsets`, default
+$j = -2,\dots,2$).
 
 **The two preset baths.**
 
@@ -169,6 +175,7 @@ est  = s.sampled_vacf(t, n_traj=10_000, seed=1)     # eq. (9): est.C, est.Cdot_a
 boot = est.bootstrap(1000)                          # replicate curves: boot.std(), boot.band()
 
 data = s.inversion_data(t, est, derivative="acc")  # C, dC/dt and the exact Γ, bundled for your solver
+data = s.inversion_data(t, est, "sym", numerical=True)   # symmetric estimator, velocities differenced by np.gradient(edge_order=2)
 # Gamma_solved = my_solver(data.C, data.Cdot, data.dt)      solves eq. (5)
 # data.residual(Gamma_solved)                               max error against the exact Γ
 ```
@@ -253,8 +260,8 @@ Everything below is available as `kz.<name>` after `import kac_zwanzig as kz`.
 | `s.spectral_measure()` → `nu, a2` | mode frequencies and particle weights, eq. (6) |
 | `s.eigenvectors()` | full eigenvector matrix (needed only for the random force) |
 | `s.trajectory(t, n_traj=1, seed=None, positions=True, random_force=False)` | `Trajectory` with `v, a, q, F` of shape `(n_traj, len(t))`, eq. (8) |
-| `s.sampled_vacf(t, n_traj, seed=None, normalization="sample", n_blocks=50)` | `VACFEstimate`, eq. (9) |
-| `s.inversion_data(t, estimate=None, derivative="acc")` | `InversionData`: `.C, .Cdot, .dt, .memory_kernel, .memory_kernel_0, .residual(Γ)` |
+| `s.sampled_vacf(t, n_traj, seed=None, normalization="sample", n_blocks=50, fd_offsets=(-2,…,2))` | `VACFEstimate`, eq. (9) |
+| `s.inversion_data(t, estimate=None, derivative="acc", numerical=None)` | `InversionData`: `.C, .Cdot, .dt, .memory_kernel, .memory_kernel_0, .residual(Γ)`. `derivative` ∈ `"acc", "sym", "fd2", "fd4", "fd6", "exact"` or a callable; `numerical` is `None` (exact velocity derivatives), `True` (`np.gradient` with `edge_order=2`) or any `f(x, dt)` |
 
 ### Sampling, propagation, estimators (`kac_zwanzig.sample`, `.propagate`, `.estimate`)
 
@@ -267,6 +274,10 @@ Everything below is available as `kz.<name>` after `import kac_zwanzig as kz`.
 | `kz.gle_residual(s, traj)` | `M dv/dt + MΩ²q + ∫K_N v − F` on the trajectory grid |
 | `kz.vacf_ensemble(s, t, n_traj, rng, normalization, n_blocks)` | `VACFEstimate` (same as `s.sampled_vacf`) |
 | `est.C`, `est.Cdot_acc`, `est.Cdot_sym` | pooled estimate; `⟨v̇(t)v(0)⟩` derivative; its symmetrized version |
+| `est.cdot(derivative="acc", numerical=None)` | `dC/dt` with any estimator, analytic or numerical (as in `inversion_data`) |
+| `est.C_window`, `est.window_offsets` | `⟨v(t) v(jΔt)⟩` on the offsets, used by the numerical symmetric estimator |
+| `boot.cdot(b, derivative, numerical)`, `boot.window(b)` | the same for bootstrap replicate `b` (the window is resampled with the same groups) |
+| `kz.select_derivative(...)`, `kz.partner_derivative(window, offsets, dt, f)` | the shared derivative logic, for callers working with raw arrays |
 | `est.stderr(which="C")` | standard error from the spread of the groups |
 | `est.bootstrap(n_boot, seed)` → `BootstrapResult` | replicate curves `.C, .Cdot_acc, .Cdot_sym` with `.std()`, `.band(level)`, `.covariance()` |
 | `est.blocks_C`, `est.blocks_R`, `est.block_sizes` | per-group normalized and raw estimates |
@@ -290,7 +301,14 @@ Everything below is available as `kz.<name>` after `import kac_zwanzig as kz`.
   initial conditions, which does converge (`kz.vacf_time_average` exists to demonstrate the trap).
 - **Derivatives.** `est.Cdot_acc` uses the acceleration along each trajectory, so it has no
   differencing error; `kz.finite_difference` is the alternative. Because the noise in (9) is
-  smooth in time, differencing amplifies it far less than white noise would.
+  smooth in time, differencing amplifies it far less than white noise would. With
+  `numerical=`, the rule is called as `f(x, dt)` and must return an array like `x`.
+  `np.gradient` is one-sided at the ends. With the default `edge_order=2` the numerical
+  asymmetric estimate at $t = 0$ is off by $O(\Delta t^3)$; plain `np.gradient` (`edge_order=1`)
+  is off by about $-\Gamma(0)\Delta t/2$ there (`finite_difference` uses $C(-t) = C(t)$ and gives 0). For the
+  symmetric estimator the rule's stencil must fit in `fd_offsets`; widen it at sampling time
+  for longer stencils, or pass `fd_offsets=range(0, 5)` to mimic data stored only after each
+  time origin. The window adds about 7% to the sampling cost.
 - **Cost.** The eigensolve takes about a second at $N = 2000$ and scales as $N^3$. `sampled_vacf`
   never forms the trajectory array ($O(N (n_traj + len(t)))$; $10^6$ trajectories in about 30 s).
   `trajectory` does form it, $n_traj \times len(t)$ doubles, and the random force additionally needs

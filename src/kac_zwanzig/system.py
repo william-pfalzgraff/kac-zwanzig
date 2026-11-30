@@ -38,6 +38,9 @@ import numpy as np
 
 from .bath import Bath, cos_sum, sin_sum
 
+DEFAULT_FD_OFFSETS = (-2, -1, 0, 1, 2)
+"""Default offsets (in units of ``dt``) at which ``<v(t) v(s)>`` is kept for the numerical sym estimator."""
+
 
 @dataclass
 class InversionData:
@@ -250,7 +253,7 @@ class System:
             return None
         return (self.bath.kernel_continuum(t) + self.M * self.Omega ** 2) / self.M
 
-    def inversion_data(self, t, estimate=None, derivative: str = "acc") -> InversionData:
+    def inversion_data(self, t, estimate=None, derivative="acc", numerical=None) -> InversionData:
         """Package ``C`` and ``dC/dt`` on a uniform grid together with the exact memory kernel.
 
         Parameters
@@ -259,48 +262,61 @@ class System:
             Uniform grid starting at 0.
         estimate : VACFEstimate, optional
             A sampled estimate on the same grid (from :meth:`sampled_vacf`).  ``None`` uses
-            the exact ``C`` and ``dC/dt`` (the noise-free problem).
-        derivative : {"acc", "sym", "fd2", "fd4", "fd6", "exact"}
-            Which ``dC/dt`` to use with a sampled estimate: the acceleration cross-correlation
-            ``<v'(t) v(0)>`` (default), its symmetrized version, central finite differences of
-            the sampled ``C`` of the given order (even extension at ``t = 0``), or the exact
-            derivative (to isolate the effect of noise in ``C`` alone).
+            the exact ``C`` (the noise-free problem).
+        derivative : {"acc", "sym", "fd2", "fd4", "fd6", "exact"} or callable
+            Which ``dC/dt`` to use: the acceleration cross-correlation ``<v'(t) v(0)>``
+            (default), its symmetrized version, central finite differences of ``C`` of the
+            given order (even extension at ``t = 0``), or the exact derivative (with a
+            sampled estimate, isolates the effect of noise in ``C`` alone).  A callable is
+            shorthand for ``"acc"`` with ``numerical=<callable>``.
+        numerical : None, True or callable ``f(x, dt)``
+            For ``"acc"`` and ``"sym"``: ``None`` (default) takes the velocity derivatives
+            exactly; ``True`` takes them with :func:`numpy.gradient` and ``edge_order=2``
+            (second order at the ends too); a callable with the same convention (e.g. plain
+            ``np.gradient``) is used instead.  Numerical acc is ``f(C, dt)``; numerical sym also differentiates
+            ``<v(t) v(s)>`` along ``s`` at ``s = 0`` on the estimate's offset window (see
+            :meth:`sampled_vacf`, ``fd_offsets``).  With ``estimate=None`` the window is
+            the exact ``C(t - s)`` on the default offsets.
 
         Returns
         -------
         InversionData
             ``data.C``, ``data.Cdot``, ``data.dt``, and the exact ``data.memory_kernel`` to
             compare a solver's output against (``data.residual(Gamma)``).
+
+        Notes
+        -----
+        With ``estimate=None`` and the analytic ``"acc"``/``"sym"`` (the default), ``Cdot``
+        is the exact derivative, as before; ``"fdN"`` and ``numerical=`` now apply to the
+        exact ``C``, which isolates the discretization error of the differencing rule.
         """
-        from .estimate import finite_difference
+        from .estimate import select_derivative
         t = np.asarray(t, dtype=float).ravel()
         if t.size < 2 or abs(t[0]) > 1e-12:
             raise ValueError("t must start at 0 and have at least two points")
         dt = float(t[1] - t[0])
         if not np.allclose(np.diff(t), dt, rtol=1e-8, atol=1e-12):
             raise ValueError("t must be uniform")
+        exact = lambda: self.vacf_dot(t)
         if estimate is None:
-            C, Cdot, source = self.vacf(t), self.vacf_dot(t), "exact"
+            C = self.vacf(t)
+            offsets = np.asarray(DEFAULT_FD_OFFSETS)
+            Cdot, label = select_derivative(derivative, C, dt, numerical, Cdot_acc=exact, Cdot_sym=exact,
+                                            window=lambda: self.vacf(t[None, :] - dt * offsets[:, None]),
+                                            offsets=offsets, exact=exact)
+            source = "exact" if label in ("acc", "sym", "exact") else f"exact C, derivative={label}"
         else:
             if estimate.t.shape != t.shape or not np.allclose(estimate.t, t):
                 raise ValueError("estimate was computed on a different time grid")
             C = estimate.C
-            if derivative == "acc":
-                Cdot = estimate.Cdot_acc
-            elif derivative == "sym":
-                Cdot = estimate.Cdot_sym
-            elif derivative == "exact":
-                Cdot = self.vacf_dot(t)
-            elif derivative.startswith("fd"):
-                Cdot = finite_difference(C, dt, order=int(derivative[2:]))
-            else:
-                raise ValueError(f"unknown derivative {derivative!r}")
+            Cdot, label = select_derivative(derivative, C, dt, numerical, Cdot_acc=estimate.Cdot_acc,
+                                            Cdot_sym=estimate.Cdot_sym, window=lambda: estimate.C_window,
+                                            offsets=estimate.window_offsets, exact=exact)
             source = (f"sampled ({estimate.n_traj} trajectories, {estimate.normalization} normalization), "
-                      f"derivative={derivative}")
+                      f"derivative={label}")
         return InversionData(t, dt, np.asarray(C), np.asarray(Cdot), self.memory_kernel(t),
                              self.memory_kernel_0, source)
 
-    # ------------------------------------------------------------------ sampling conveniences
     def trajectory(self, t, n_traj: int = 1, seed: Optional[int] = None,
                    rng: Optional[np.random.Generator] = None, positions: bool = True,
                    random_force: bool = False):
@@ -351,7 +367,7 @@ class System:
 
     def sampled_vacf(self, t, n_traj: int, seed: Optional[int] = None,
                      rng: Optional[np.random.Generator] = None, normalization: str = "sample",
-                     n_blocks: int = 50, chunk: Optional[int] = None):
+                     n_blocks: int = 50, chunk: Optional[int] = None, fd_offsets=DEFAULT_FD_OFFSETS):
         """Sampled VACF and derivative estimates from ``n_traj`` independent trajectories.
 
         This is what "simulation data" means in the test bed: an ensemble average over
@@ -376,18 +392,24 @@ class System:
             Keep it at 50 or more if you intend to bootstrap; the cost is negligible.
         chunk : int, optional
             Trajectories per chunk (memory control; default about 256 MB).
+        fd_offsets : sequence of int or None
+            Offsets ``j`` at which ``<v(t) v(j dt)>`` is also kept, so that the numerical
+            sym estimator (``est.cdot("sym", numerical=True)``, ``inversion_data``) can
+            differentiate the velocity at the time origin.  Default ``(-2, -1, 0, 1, 2)``;
+            widen it for rules with longer stencils, ``None`` to skip.
 
         Returns
         -------
         VACFEstimate
-            ``est.C``, ``est.Cdot_acc`` (``<v'(t)v(0)>``), ``est.Cdot_sym``, ``est.stderr()``,
-            ``est.bootstrap()`` and the per-group raw sums.  Cost is ``O(N (n_traj + len(t)))``;
+            ``est.C``, ``est.Cdot_acc`` (``<v'(t)v(0)>``), ``est.Cdot_sym``, ``est.cdot(...)``
+            (any estimator, analytic or numerical), ``est.stderr()``, ``est.bootstrap()``
+            and the per-group raw sums.  Cost is ``O(N (n_traj + len(t)))``;
             ``10^6`` trajectories at ``N = 2000`` take about 30 s.
         """
         from .estimate import vacf_ensemble
         rng = np.random.default_rng(seed) if rng is None else rng
         return vacf_ensemble(self, t, int(n_traj), rng, normalization=normalization,
-                             n_blocks=n_blocks, chunk=chunk)
+                             n_blocks=n_blocks, chunk=chunk, fd_offsets=fd_offsets)
 
     def describe(self) -> str:
         return (f"System(M={self.M}, kT={self.kT}, Omega={self.Omega}) on {self.bath.describe()}; "

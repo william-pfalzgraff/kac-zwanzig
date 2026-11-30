@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Numerical velocity derivatives for the derivative estimators. `numerical=None | True | f(x, dt)`
+  on `System.inversion_data`, the new `VACFEstimate.cdot` and `BootstrapResult.cdot`
+  (`True` means `np.gradient` with `edge_order=2`; any function with its calling convention works). The asymmetric
+  estimator becomes $D C$; the symmetric one also differentiates the cross-correlations
+  $\langle v(t) v(s)\rangle$, which `sampled_vacf` now keeps at a few offsets around each
+  time origin (`fd_offsets`, default `-2..2`) and the bootstrap resamples.
+- `derivative=` also accepts a callable (shorthand for `"acc"` with that rule).
+- With `estimate=None`, `inversion_data` now honours `"fdN"` and `numerical=` (applied to the
+  exact `C`); the default is still the exact derivative.
+- New helpers `select_derivative`, `partner_derivative`, `default_numerical_derivative`, `DEFAULT_FD_OFFSETS`.
+
 ## 0.4.1 — 2026-09-11
 
 Metadata only: the PyPI summary now matches the repository description. No code changes.
