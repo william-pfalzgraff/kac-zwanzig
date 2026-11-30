@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-11-29 
 
 - Numerical velocity derivatives for the derivative estimators. `numerical=None | True | f(x, dt)`
   on `System.inversion_data`, the new `VACFEstimate.cdot` and `BootstrapResult.cdot`
